@@ -3,6 +3,12 @@
 
 
 
+### 构建与下载
+
+本项目通过 GitHub Actions 自动构建静态链接的 Linux 二进制文件（支持 `arm-unknown-linux-musleabihf`、`aarch64-unknown-linux-musl`、`x86_64-unknown-linux-musl`）。推送 `v*` 标签（如 `v0.2.0`）时会自动创建 Release 并上传各架构产物及 `.sha256` 校验文件。
+
+树莓派（ARMv6 硬浮点，如 Pi 1 Model B）请从 Releases 下载 `hwrng_service-arm-unknown-linux-musleabihf` 并安装到 `/usr/local/bin/hwrng_service`。
+
 ### service install
 
 write to systemd daemon file 

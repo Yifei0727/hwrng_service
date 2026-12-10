@@ -23,6 +23,8 @@ use std::{
 use base64::{engine::general_purpose, Engine as _};
 use tracing::{error, info, debug};
 
+const MAX_REQUEST_SIZE: usize = 1024 * 1024;
+
 // --- 命令行参数 ---
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about)]
@@ -68,16 +70,42 @@ impl DiskCacheManager {
             .open(&path)
             .expect("无法打开缓存文件");
 
+        let block_size: u64 = 4096;
         let current_len = file.metadata().unwrap().len();
+        let mut read_offset: u64 = 0;
         if current_len > 0 {
             info!("发现现有缓存文件，大小: {} bytes", current_len);
+            if current_len >= block_size {
+                match fallocate(
+                    file.as_raw_fd(),
+                    FallocateFlags::FALLOC_FL_COLLAPSE_RANGE,
+                    0,
+                    block_size as i64,
+                ) {
+                    Ok(_) => {
+                        info!("启动时丢弃缓存头部 {} bytes，防止重启后重复发放", block_size);
+                    }
+                    Err(e) => {
+                        error!("启动时 fallocate COLLAPSE_RANGE 失败: {}", e);
+                        read_offset = block_size;
+                        info!("启动时丢弃缓存头部 {} bytes，防止重启后重复发放", block_size);
+                    }
+                }
+            } else {
+                if let Err(e) = file.set_len(0) {
+                    error!("启动时清空小缓存文件失败: {}", e);
+                    read_offset = current_len;
+                } else {
+                    info!("启动时丢弃缓存头部 {} bytes，防止重启后重复发放", current_len);
+                }
+            }
         }
 
         Self {
             file,
             file_path: path,
-            read_offset: 0,
-            block_size: 4096,
+            read_offset,
+            block_size,
         }
     }
 
@@ -168,14 +196,14 @@ struct ErrorResponse {
 }
 
 // --- 生产者任务 ---
-async fn rng_producer(source_path: String, state: Arc<AppState>) {
+fn rng_producer(source_path: String, state: Arc<AppState>) {
     info!("生产者启动: 源={}, 内存上限={}B", source_path, state.max_mem_size);
     
     loop {
         let file_result = File::open(&source_path);
         if let Err(e) = file_result {
             error!("打开 RNG 源失败: {}, 5秒后重试", e);
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            std::thread::sleep(Duration::from_secs(5));
             continue;
         }
         let mut file = file_result.unwrap();
@@ -217,19 +245,17 @@ async fn rng_producer(source_path: String, state: Arc<AppState>) {
                             // 锁在这里自动释放 (Drop)
                         }; 
 
-                        // 此时没有持有锁，可以安全 await
                         if let Some(duration) = sleep_duration {
-                            tokio::time::sleep(duration).await;
+                            std::thread::sleep(duration);
                         }
                     }
                 }
-                Ok(_) => { tokio::time::sleep(Duration::from_millis(100)).await; }
+                Ok(_) => { std::thread::sleep(Duration::from_millis(100)); }
                 Err(e) => {
                     error!("读取 RNG 失败: {}", e);
                     break; 
                 }
             }
-            tokio::task::yield_now().await;
         }
     }
 }
@@ -239,7 +265,7 @@ async fn get_random(
     Path(size): Path<usize>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if size > 50 * 1024 * 1024 { 
+    if size > MAX_REQUEST_SIZE { 
          return (StatusCode::BAD_REQUEST, Json(ErrorResponse { message: "Request too large".into() })).into_response();
     }
 
@@ -291,9 +317,10 @@ async fn main() {
 
     let producer_state = shared_state.clone();
     let rng_source = args.rng_source.clone();
-    tokio::spawn(async move {
-        rng_producer(rng_source, producer_state).await;
-    });
+    std::thread::Builder::new()
+        .name("rng-producer".into())
+        .spawn(move || rng_producer(rng_source, producer_state))
+        .expect("无法启动生产者线程");
 
     let app = Router::new()
         .route("/api/random/:size", get(get_random))

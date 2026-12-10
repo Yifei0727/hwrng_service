@@ -1,0 +1,38 @@
+name: build
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [arm-unknown-linux-musleabihf, aarch64-unknown-linux-musl, x86_64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - run: cross build --release --locked --target ${{ matrix.target }}
+      - name: package
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/hwrng_service dist/hwrng_service-${{ matrix.target }}
+          cd dist && sha256sum hwrng_service-${{ matrix.target }} > hwrng_service-${{ matrix.target }}.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hwrng_service-${{ matrix.target }}
+          path: dist/*
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
